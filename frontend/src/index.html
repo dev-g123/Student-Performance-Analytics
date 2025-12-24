@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Student Performance — Auto-ID & CSV Schema Mapping</title>
+
+  <!-- Libraries -->
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+  <style>
+    :root{--accent:#0078d4;--light:#f3f9ff;--muted:#666}
+    body{font-family:"Segoe UI",Arial,sans-serif;margin:0;padding:20px;color:#222;background:#fff}
+    h1{margin:0 0 12px;font-size:22px}
+    .uploader{border:2px dashed #cfdcec;padding:18px;border-radius:8px;display:flex;gap:12px;align-items:center;margin-bottom:12px;background:linear-gradient(180deg,#fff,#fbfeff)}
+    .left{flex:1;min-width:260px}
+    .left h3{margin:0 0 6px;font-size:16px}
+    .left p{margin:0;color:var(--muted);font-size:13px}
+    .right{display:flex;gap:8px;align-items:center}
+    input[type="file"]{padding:6px}
+    button{padding:8px 12px;border-radius:6px;border:1px solid #cfdcec;background:#f8f8f8;cursor:pointer}
+    button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+    #status{margin:6px 0 12px;color:#333;font-size:14px}
+    .nav{margin:8px 0 16px}
+    .nav button{margin-right:8px}
+    .kpi-row{display:flex;gap:16px;margin:12px 0;flex-wrap:wrap}
+    .kpi-card{flex:1;min-width:160px;padding:12px;border-radius:6px;background:var(--light);border:1px solid #cfe4ff}
+    .kpi-label{font-size:12px;color:#555}
+    .kpi-value{font-size:24px;font-weight:600;margin-top:4px}
+    .table{width:100%;border-collapse:collapse;margin-top:12px}
+    .table th,.table td{border:1px solid #ddd;padding:6px 8px;text-align:left}
+    .table th{background:#f0f0f0}
+    .row-low{background:#ffdddd}
+    .student-panel{margin-top:12px;padding:12px;border-radius:6px;border:1px solid #ddd;background:#fafafa;max-width:520px}
+    .hint{font-size:13px;color:var(--muted)}
+    .small{font-size:12px;color:var(--muted)}
+  </style>
+</head>
+<body>
+  <h1>Student Performance — Auto-ID & CSV Schema Mapping</h1>
+
+  <div class="uploader" role="region" aria-label="Upload data">
+    <div class="left">
+      <h3>Upload Excel (.xlsx/.xls) or click the CSV button</h3>
+      
+    </div>
+
+    <div class="right">
+      <input id="excelFile" type="file" accept=".xlsx,.xls,.csv" />
+      <div>
+        <button id="btn-load-csv">Load CSV (Student_datasetc.csv)</button><br>
+        <button id="btn-sample" class="small">Load sample data</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="status">Awaiting file upload...</div>
+
+  <div class="nav" role="navigation" aria-label="Views">
+    <button id="btn-overview" class="primary">Overview</button>
+    <button id="btn-teacher">Teacher</button>
+    <button id="btn-student">Student</button>
+  </div>
+
+  <div id="view-root"></div>
+
+  <script>
+    // ---------- state ----------
+    let data = []; // normalized rows
+    let currentView = "overview";
+    let raceFilter = "All";
+    let selectedStudentId = null;
+
+    const excelInput = document.getElementById("excelFile");
+    const statusEl = document.getElementById("status");
+    const root = document.getElementById("view-root");
+
+    // ---------- helpers ----------
+    function setStatus(msg, isError=false) {
+      statusEl.textContent = msg;
+      statusEl.style.color = isError ? "crimson" : "#333";
+      console.log("[STATUS]", msg);
+    }
+
+    // normalizeRow can accept an index to generate IDs when missing
+    function normalizeRow(raw, idxForId = 0) {
+      const get = (obj, ...names) => {
+        for (const n of names) {
+          if (n in obj && obj[n] !== undefined) return obj[n];
+          const key = Object.keys(obj).find(k => k && k.toLowerCase().replace(/\s+/g,"") === n.toLowerCase().replace(/\s+/g,""));
+          if (key) return obj[key];
+        }
+        return undefined;
+      };
+
+      // possible header names in your CSV
+      const studentIdRaw = get(raw, "studentId", "student id", "id");
+      const name = get(raw, "name", "full name", "student name") || "";
+      const gender = get(raw, "gender") || "";
+      const race = get(raw, "race/ethnicity", "race", "ethnicity") || "";
+      const parentEducation = get(raw, "parental level of education", "parentallevelofeducation") || "";
+      const lunch = get(raw, "lunch") || "";
+      const testPrep = get(raw, "test preparation course", "test preparation") || "";
+
+      // scores might be in separate columns or combined
+      const math = get(raw, "math score", "math") ;
+      const reading = get(raw, "reading score", "reading");
+      const writing = get(raw, "writing score", "writing");
+      const totalScoreCol = get(raw, "total_score", "total score", "totalscore", "total_score");
+      const scorePercentage = get(raw, "score_percentage", "score percentage", "score%");
+
+      // smi may be in CSV; it could be decimal (0.59) or percent (59)
+      let smiRaw = get(raw, "smi", "SMI", "smi %", "smi_percent", "smi%");
+
+      // Compute totalScore if missing by summing subject scores (if those exist)
+      let totalScore = null;
+      if (totalScoreCol !== undefined && totalScoreCol !== "") {
+        totalScore = Number(totalScoreCol);
+      } else if ((math !== undefined && math !== "") || (reading !== undefined && reading !== "") || (writing !== undefined && writing !== "")) {
+        const m = Number(math) || 0;
+        const r = Number(reading) || 0;
+        const w = Number(writing) || 0;
+        totalScore = m + r + w;
+      } else {
+        totalScore = 0;
+      }
+
+      // Normalize score percentage if available (if missing, we might compute later)
+      let scorePerc = undefined;
+      if (scorePercentage !== undefined && scorePercentage !== "") {
+        scorePerc = Number(scorePercentage);
+        // if given as 0.85 assume decimal, if >1 and <=100 assume percent
+        if (scorePerc > 1) scorePerc = scorePerc / 100;
+      } else {
+        // optional: if you know max total (e.g., 300 for 3 subjects each 100) compute
+        // if totalScore > 0 => assume max total 300
+        if (totalScore > 0) scorePerc = (totalScore / 300);
+      }
+
+      // Normalize SMI value: if >1 assume percent; convert to decimal
+      let smi = 0;
+      if (smiRaw !== undefined && smiRaw !== "") {
+        smi = Number(smiRaw);
+        if (smi > 1) smi = smi / 100;
+      } else if (scorePerc !== undefined) {
+        // if smi not provided, use scorePerc as a rough proxy (optional)
+        smi = scorePerc;
+      } else {
+        smi = 0;
+      }
+
+      // create/generate studentId if missing
+      let studentId = (studentIdRaw !== undefined && String(studentIdRaw).trim() !== "") ? String(studentIdRaw).trim() : null;
+      if (!studentId) {
+        // prefer using name initials if available, else use S### pattern
+        if (name && name.trim()) {
+          const initials = name.split(/\s+/).map(p => p[0]).slice(0,3).join("").toUpperCase();
+          studentId = `${initials}-${String(idxForId+1).padStart(3,"0")}`;
+        } else {
+          studentId = `S${String(idxForId+1).padStart(3,"0")}`;
+        }
+      }
+
+      return {
+        studentId,
+        name: String(name).trim(),
+        gender: String(gender).trim(),
+        race: String(race).trim(),
+        parentalEducation: String(parentEducation).trim(),
+        lunch: String(lunch).trim(),
+        testPrep: String(testPrep).trim(),
+        totalScore: Number(totalScore) || 0,
+        scorePercentage: (scorePerc === undefined || isNaN(scorePerc)) ? 0 : Number(scorePerc),
+        smi: (smi === undefined || isNaN(smi)) ? 0 : Number(smi)
+      };
+    }
+
+    function computeAverages(rows) {
+      if (!rows || rows.length === 0) return { avgScore: 0, avgSMI: 0, passRate: 0 };
+      const n = rows.length;
+      const avgScore = rows.reduce((s, r) => s + (Number(r.totalScore) || 0), 0) / n;
+      const avgSMI = rows.reduce((s, r) => s + (Number(r.smi) || 0), 0) / n;
+      const passRate = rows.filter(r => (Number(r.totalScore) || 0) >= 180).length / n; // pass threshold: 60% of 300 => 180
+      return { avgScore, avgSMI, passRate };
+    }
+
+    // ---------- rendering ----------
+    function renderOverview() {
+      const { avgScore, avgSMI, passRate } = computeAverages(data);
+      root.innerHTML = `
+        <div>
+          <h2>Overview</h2>
+          <div class="kpi-row">
+            <div class="kpi-card">
+              <div class="kpi-label">Average Score</div>
+              <div class="kpi-value">${avgScore.toFixed(1)}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Average SMI</div>
+              <div class="kpi-value">${(avgSMI * 100).toFixed(1)}%</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Pass Rate (≥60%)</div>
+              <div class="kpi-value">${(passRate * 100).toFixed(1)}%</div>
+            </div>
+          </div>
+          <p class="small">Red rows highlight low-SMI students (SMI &lt; 50%).</p>
+        </div>
+      `;
+    }
+
+    function renderTeacher() {
+      const rows = (raceFilter === "All") ? data : data.filter(r => r.race === raceFilter);
+      const tableRows = rows.map(r => {
+        const low = Number(r.smi) < 0.5 ? "row-low" : "";
+        return `<tr class="${low}">
+          <td>${r.studentId}</td>
+          <td>${r.name}</td>
+          <td>${r.gender}</td>
+          <td>${r.race}</td>
+          <td>${Number(r.totalScore).toFixed(1)}</td>
+          <td>${(Number(r.smi) * 100).toFixed(1)}</td>
+        </tr>`;
+      }).join("");
+      root.innerHTML = `
+        <div>
+          <h2>Teacher View</h2>
+          <label class="small">Filter by race: 
+            <select id="race-select">
+              <option>All</option>
+              ${[...new Set(data.map(d => d.race).filter(Boolean))].map(g => `<option>${g}</option>`).join("")}
+            </select>
+          </label>
+          <table class="table">
+            <thead><tr><th>ID</th><th>Name</th><th>Gender</th><th>Race/Ethnicity</th><th>Total Score</th><th>SMI (%)</th></tr></thead>
+            <tbody>${tableRows}</tbody>
+          </table>
+          <p class="hint">Rows in red are at-risk (SMI &lt; 50%).</p>
+        </div>
+      `;
+      const sel = document.getElementById("race-select");
+      if (sel) {
+        sel.value = raceFilter;
+        sel.addEventListener("change", e => { raceFilter = e.target.value; render(); });
+      }
+    }
+
+    function renderStudent() {
+      if (!selectedStudentId && data.length) selectedStudentId = data[0].studentId;
+      const student = data.find(r => r.studentId === selectedStudentId) || data[0];
+      if (!student) { root.innerHTML = "<p>No data</p>"; return; }
+      const options = data.map(r => `<option value="${r.studentId}">${r.studentId} - ${r.name}</option>`).join("");
+      root.innerHTML = `
+        <div>
+          <h2>Student View</h2>
+          <label class="small">Select student: <select id="student-select">${options}</select></label>
+          <div class="student-panel">
+            <div><strong>ID:</strong> ${student.studentId}</div>
+            <div><strong>Name:</strong> ${student.name}</div>
+            <div><strong>Total Score:</strong> ${Number(student.totalScore).toFixed(1)} / 300</div>
+            <div><strong>Score %:</strong> ${(Number(student.scorePercentage) * 100).toFixed(1)}%</div>
+            <div><strong>SMI:</strong> ${(Number(student.smi) * 100).toFixed(1)}%</div>
+            <div><strong>Status:</strong> ${Number(student.smi) < 0.5 ? "Needs more consistency" : "On track"}</div>
+          </div>
+        </div>
+      `;
+      const sel = document.getElementById("student-select");
+      sel.value = selectedStudentId;
+      sel.addEventListener("change", e => { selectedStudentId = e.target.value; renderStudent(); });
+    }
+
+    function render() {
+      document.getElementById("btn-overview").classList.toggle("primary", currentView === "overview");
+      document.getElementById("btn-teacher").classList.toggle("primary", currentView === "teacher");
+      document.getElementById("btn-student").classList.toggle("primary", currentView === "student");
+
+      if (!data || data.length === 0) {
+        root.innerHTML = "<p>No data loaded. Upload Excel or click Load CSV (Student_datasetc.csv).</p>";
+        return;
+      }
+      if (currentView === "overview") renderOverview();
+      else if (currentView === "teacher") renderTeacher();
+      else if (currentView === "student") renderStudent();
+    }
+
+    // ---------- robust CSV loader (auto-detect delimiter, handle header/no-header) ----------
+    async function loadCSVFile(filename = "Student_datasetc.csv") {
+      try {
+        setStatus("Loading CSV file: " + filename);
+        const res = await fetch(filename);
+        if (!res.ok) throw new Error("Fetch failed: " + res.status + " " + res.statusText);
+        const text = await res.text();
+        const trimmedText = text.replace(/^\uFEFF/, "");
+
+        // detect delimiter
+        const sampleLines = trimmedText.split(/\r\n|\n/).slice(0, 8).filter(Boolean);
+        const delimCandidates = [",", ";", "\t", "|"];
+        let detectedDelim = ",";
+        let best = -1;
+        for (const d of delimCandidates) {
+          const counts = sampleLines.map(l => l.split(d).length - 1);
+          const avg = counts.reduce((a, b) => a + b, 0) / (counts.length || 1);
+          if (avg > best) { best = avg; detectedDelim = d; }
+        }
+
+        // try header:true
+        let parsed = Papa.parse(trimmedText, { header: true, skipEmptyLines: true, dynamicTyping: true, delimiter: detectedDelim });
+        // if no header fields found, parse as no-header and assume columns
+        if ((!parsed.meta || !parsed.meta.fields || parsed.meta.fields.length === 0) && parsed.data && parsed.data.length) {
+          // parse without header
+          const parsedNoHeader = Papa.parse(trimmedText, { header: false, skipEmptyLines: true, dynamicTyping: true, delimiter: detectedDelim });
+          const rows = parsedNoHeader.data;
+          // assume order: math score, reading score, writing score, total_score, score_percentage, smi might not be present in that order
+          // we will assume columns order as originally requested: studentId,name,gender,race,totalScore,smi
+          const mapped = rows.map((cols, idx) => {
+            const c = cols.concat(Array(Math.max(0, 12 - cols.length)).fill(""));
+            // try to pick out known columns by index positions similar to user's layout:
+            // Provided header example started with gender,race/ethnicity,... then scores. When no header, we cannot reliably map — we assume:
+            // [studentId, name, gender, race, totalScore, smi] fallback
+            return {
+              studentId: String(c[0] || `S${String(idx + 1).padStart(3, "0")}`),
+              name: String(c[1] || ""),
+              gender: String(c[2] || ""),
+              race: String(c[3] || ""),
+              parentalEducation: String(c[4] || ""),
+              lunch: String(c[5] || ""),
+              testPrep: String(c[6] || ""),
+              totalScore: Number(c[7] || 0),
+              scorePercentage: Number(c[8] || 0),
+              smi: (c[9] !== undefined && c[9] !== "") ? (Number(c[9]) > 1 ? Number(c[9]) / 100 : Number(c[9])) : 0
+            };
+          }).filter(r => r.studentId);
+          if (!mapped.length) { setStatus("CSV parsed but no usable rows found (no header and no data).", true); data = []; render(); return; }
+          // ensure normalized shape by running through normalizeRow with synthetic object
+          data = mapped.map((r, idx) => normalizeRow(r, idx));
+          selectedStudentId = data[0].studentId;
+          setStatus(`CSV loaded without header: ${data.length} rows (delimiter: "${detectedDelim === "\t" ? "\\t" : detectedDelim}")`);
+          render();
+          return;
+        }
+
+        // header parsing succeeded
+        if (parsed.data && parsed.data.length) {
+          // normalize using row index to generate IDs if needed
+          const mapped = parsed.data.map((row, idx) => normalizeRow(row, idx)).filter(r => r.studentId);
+          if (!mapped.length) { setStatus("CSV loaded but no valid rows found after mapping headers. Check header names.", true); data = []; render(); return; }
+          data = mapped;
+          selectedStudentId = data[0].studentId;
+          setStatus(`CSV loaded: ${data.length} rows (delimiter: "${detectedDelim === "\t" ? "\\t" : detectedDelim}")`);
+          render();
+          return;
+        }
+
+        setStatus("CSV parsing returned no rows. Check file content/encoding.", true);
+        data = [];
+        render();
+      } catch (err) {
+        console.error(err);
+        setStatus("Error loading CSV: " + (err.message || err), true);
+      }
+    }
+
+    // ---------- Excel loader (SheetJS) ----------
+    function handleExcelFile(file) {
+      if (!file) return;
+      setStatus("Reading Excel file...");
+      const reader = new FileReader();
+      reader.onload = function (e) {
+        try {
+          const dataBinary = e.target.result;
+          const wb = XLSX.read(dataBinary, { type: "binary" });
+          const sheet = wb.Sheets[wb.SheetNames[0]];
+          const rows = XLSX.utils.sheet_to_json(sheet, { defval: "" });
+          if (!rows || rows.length === 0) { setStatus("Excel file empty or unreadable.", true); return; }
+          // map rows using index to create IDs
+          const mapped = rows.map((r, idx) => normalizeRow(r, idx)).filter(r => r.studentId);
+          if (!mapped.length) { setStatus("Excel parsed but no valid rows found. Check header names.", true); data = []; render(); return; }
+          data = mapped;
+          selectedStudentId = data[0].studentId;
+          setStatus(`Excel loaded: ${data.length} rows`);
+          render();
+        } catch (err) {
+          console.error(err);
+          setStatus("Error parsing Excel file: " + (err.message || err), true);
+        }
+      };
+      reader.readAsBinaryString(file);
+    }
+
+    // ---------- sample data ----------
+    function loadSampleData() {
+      data = [
+        { studentId: "S001", name: "Student 1", gender: "female", race: "group B", totalScore: 72.67, scorePercentage: 0.242, smi: 0.59 },
+        { studentId: "S002", name: "Student 2", gender: "female", race: "group C", totalScore: 82.33, scorePercentage: 0.274, smi: 0.93 },
+        { studentId: "S003", name: "Student 3", gender: "male",   race: "group A", totalScore: 49.33, scorePercentage: 0.164, smi: 0.20 }
+      ];
+      selectedStudentId = data[0].studentId;
+      setStatus(`Sample loaded: ${data.length} rows`);
+      render();
+    }
+
+    // ---------- UI wiring ----------
+    document.getElementById("btn-load-csv").addEventListener("click", () => loadCSVFile("Student_datasetc.csv"));
+    document.getElementById("btn-sample").addEventListener("click", loadSampleData);
+    document.getElementById("btn-overview").addEventListener("click", () => { currentView = "overview"; render(); });
+    document.getElementById("btn-teacher").addEventListener("click", () => { currentView = "teacher"; render(); });
+    document.getElementById("btn-student").addEventListener("click", () => { currentView = "student"; render(); });
+
+    excelInput.addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const name = file.name.toLowerCase();
+      if (name.endsWith(".csv")) {
+        // if user uploads .csv via file input, parse it using PapaParse directly
+        const reader = new FileReader();
+        reader.onload = function(evt) {
+          const text = evt.target.result;
+          // Use the same routine as loadCSVFile but from text, so reuse logic by creating a temporary Blob URL isn't necessary.
+          // We'll parse header auto-detection directly:
+          (async function parseFromText(txt) {
+            try {
+              // call a lightweight parse: detect delim then parse with header:true
+              const trimmed = txt.replace(/^\uFEFF/, "");
+              const sampleLines = trimmed.split(/\r\n|\n/).slice(0, 8).filter(Boolean);
+              const delimCandidates = [",", ";", "\t", "|"];
+              let detectedDelim = ",";
+              let best = -1;
+              for (const d of delimCandidates) {
+                const counts = sampleLines.map(l => l.split(d).length - 1);
+                const avg = counts.reduce((a, b) => a + b, 0) / (counts.length || 1);
+                if (avg > best) { best = avg; detectedDelim = d; }
+              }
+              const parsed = Papa.parse(trimmed, { header: true, skipEmptyLines: true, dynamicTyping: true, delimiter: detectedDelim });
+              if (parsed.data && parsed.data.length) {
+                data = parsed.data.map((r, idx) => normalizeRow(r, idx)).filter(r => r.studentId);
+                selectedStudentId = data.length ? data[0].studentId : null;
+                setStatus(`CSV (uploaded) loaded: ${data.length} rows`);
+                render();
+                return;
+              }
+              setStatus("Uploaded CSV parsed no rows.", true);
+            } catch (err) { console.error(err); setStatus("Error parsing uploaded CSV: " + (err.message||err), true); }
+          })(reader.result);
+        };
+        reader.readAsText(file);
+      } else {
+        // Excel
+        handleExcelFile(file);
+      }
+    });
+
+    // on load
+    window.addEventListener("load", () => {
+      setStatus("Please upload your Excel file (.xlsx/.xls) or click Load CSV (Student_datasetc.csv).");
+      render();
+    });
+
+    // helpful console tip
+    console.log("Ready. Upload .xlsx/.xls/.csv or click Load CSV (Student_datasetc.csv). Use Live Server or python -m http.server to avoid fetch restrictions.");
+  </script>
+</body>
+</html>
